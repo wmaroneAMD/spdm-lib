@@ -131,7 +131,26 @@ pub trait SpdmPalIoTransport {
     ///   failed.
     fn recv_request(&self) -> PalResult<Self::Io<'_>>;
 
+    /// Non-blocking receive used by `SpdmStack::step`.
+    ///
+    /// Same contract as [`Self::recv_request`], but returns `Ok(None)` at
+    /// once when no request is pending. The default delegates to the
+    /// blocking [`Self::recv_request`]; a bare-metal transport serving a
+    /// cooperative main loop overrides it.
+    ///
+    /// # Returns
+    ///
+    /// * `Ok(Some(Io))` — A request was received.
+    /// * `Ok(None)` — No request is pending.
+    /// * `Err(PalErrorCode)` — A transport-level error.
+    fn try_recv_request(&self) -> PalResult<Option<Self::Io<'_>>> {
+        self.recv_request().map(Some)
+    }
+
     /// Sends an SPDM response back to the remote endpoint.
+    ///
+    /// A transport used from a cooperative main loop should not block
+    /// here indefinitely; queue the frame and drain it from the loop.
     ///
     /// `msg[0..header_size()]` is reserved for the transport's
     /// framing header (filled by the implementation in place);

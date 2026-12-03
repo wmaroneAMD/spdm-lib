@@ -62,6 +62,15 @@ pub(crate) type Sessions<Pal, const N: usize> = SessionManager<
 pub(crate) type ConnState<'a, Pal> =
     ConnectionState<<Pal as SpdmPalHash>::State, <Pal as SpdmPalAlloc>::LargeBuf>;
 
+/// Outcome of one [`SpdmStack::step`] call.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// No request was pending; the caller may sleep or do other work.
+    Idle,
+    /// One request was processed.
+    Handled,
+}
+
 /// Connection phase tracked on the responder so the dispatcher can
 /// enforce the SPDM ordering
 /// `GET_VERSION → GET_CAPABILITIES → NEGOTIATE_ALGORITHMS`.
@@ -415,117 +424,141 @@ impl<Pal: SpdmPal, const MAX_SESSIONS: usize, Vdm: SpdmVdmBackend>
         }
     }
 
-    /// Main responder run loop. On each iteration: receive one request, dispatch
-    /// it to the matching handler (routing `VENDOR_DEFINED_REQUEST` to the
-    /// registered VDM backend), and send back either the handler's response or a
-    /// SPDM `ERROR` PDU. A matched VDM backend can request no response for
-    /// vendor-protocol failures that should be dropped. Returns only on a fatal
-    /// transport error (`recv_request` / `send_response` failure).
+    /// Main responder run loop: calls [`Self::step`] forever.
+    ///
+    /// Suits a PAL whose [`SpdmPalIoTransport::try_recv_request`] blocks
+    /// (the default). A cooperative main loop calls [`Self::step`] itself.
     ///
     /// # Returns
     ///
     /// * `Err(PalErrorCode)` — A fatal transport error. Successful
     ///   loops never return.
     pub fn run(&mut self) -> PalResult<()> {
+        loop {
+            self.step()?;
+        }
+    }
+
+    /// Advances the session watchdog, then handles at most one request.
+    ///
+    /// On a request: dispatch it to the matching handler (routing
+    /// `VENDOR_DEFINED_REQUEST` to the registered VDM backend) and send
+    /// back either the handler's response or a SPDM `ERROR` PDU. A matched
+    /// VDM backend can request no response for vendor-protocol failures
+    /// that should be dropped.
+    ///
+    /// Never blocks waiting for input if the PAL overrides
+    /// [`SpdmPalIoTransport::try_recv_request`]; the watchdog advances on
+    /// every call, not only when a request arrives.
+    ///
+    /// # Returns
+    ///
+    /// * `Ok(Step::Idle)` — No request was pending.
+    /// * `Ok(Step::Handled)` — One request was processed (responded to or
+    ///   deliberately dropped).
+    ///
+    /// # Errors
+    ///
+    /// * `Err(PalErrorCode)` — A transport error from `try_recv_request`
+    ///   or `send_response`.
+    pub fn step(&mut self) -> PalResult<Step> {
         #[cfg(feature = "debug-trace")]
         use core::fmt::Write;
         #[cfg(feature = "debug-trace")]
         let mut console = spdm_console::Console::<spdm_transport_sys::DefaultSyscalls>::writer();
-        loop {
-            let io = self.pal.recv_request()?;
-            // Blocking receive means the watchdog can only be evaluated when
-            // the responder wakes; a silent session is reclaimed on the next
-            // inbound message rather than at the instant its deadline passes.
-            let _ = self.sessions.expire_due(self.pal.now().0);
-            #[cfg(feature = "debug-trace")]
-            {
-                let r = io.request();
-                let n = r.len().min(8);
-                let _ = write!(&mut console, "[spdm] req len={}", r.len());
-                for x in &r[..n] {
-                    let _ = write!(&mut console, " {:02x}", x);
-                }
-                let _ = writeln!(&mut console);
+        let _ = self.sessions.expire_due(self.pal.now().0);
+        let Some(io) = self.pal.try_recv_request()? else {
+            return Ok(Step::Idle);
+        };
+        #[cfg(feature = "debug-trace")]
+        {
+            let r = io.request();
+            let n = r.len().min(8);
+            let _ = write!(&mut console, "[spdm] req len={}", r.len());
+            for x in &r[..n] {
+                let _ = write!(&mut console, " {:02x}", x);
             }
+            let _ = writeln!(&mut console);
+        }
 
-            match io.kind() {
-                SpdmPalIoKind::Message => {
-                    let (code, req_version) = decode_header(io.request());
-                    match dispatch(
-                        &mut self.state,
-                        &mut self.sessions,
-                        &self.pal,
-                        &io,
-                        code,
-                        &self.vdm_backend,
-                    ) {
-                        Ok(mut rsp) => {
-                            #[cfg(feature = "debug-trace")]
-                            {
-                                let head = self.pal.header_size();
-                                let body = &rsp[head..];
-                                let n = body.len().min(8);
-                                let _ = write!(&mut console, "[spdm] rsp len={}", body.len());
-                                for x in &body[..n] {
-                                    let _ = write!(&mut console, " {:02x}", x);
-                                }
-                                let _ = writeln!(&mut console);
+        match io.kind() {
+            SpdmPalIoKind::Message => {
+                let (code, req_version) = decode_header(io.request());
+                match dispatch(
+                    &mut self.state,
+                    &mut self.sessions,
+                    &self.pal,
+                    &io,
+                    code,
+                    &self.vdm_backend,
+                ) {
+                    Ok(mut rsp) => {
+                        #[cfg(feature = "debug-trace")]
+                        {
+                            let head = self.pal.header_size();
+                            let body = &rsp[head..];
+                            let n = body.len().min(8);
+                            let _ = write!(&mut console, "[spdm] rsp len={}", body.len());
+                            for x in &body[..n] {
+                                let _ = write!(&mut console, " {:02x}", x);
                             }
-                            self.pal
-                                .send_response(&io, SpdmPalIoKind::Message, &mut rsp)?
+                            let _ = writeln!(&mut console);
                         }
-                        Err(e) => {
-                            if e.is_no_response() {
-                                continue;
-                            }
-                            #[cfg(feature = "debug-trace")]
-                            {
-                                let _ = writeln!(
-                                    &mut console,
-                                    "[spdm] err spec=0x{:02x} req_ver=0x{:02x}",
-                                    e.spec_byte(),
-                                    req_version.to_u8()
-                                );
-                            }
-                            self.send_error_pdu(&io, e, req_version)?
+                        self.pal
+                            .send_response(&io, SpdmPalIoKind::Message, &mut rsp)?
+                    }
+                    Err(e) => {
+                        if e.is_no_response() {
+                            return Ok(Step::Handled);
                         }
+                        #[cfg(feature = "debug-trace")]
+                        {
+                            let _ = writeln!(
+                                &mut console,
+                                "[spdm] err spec=0x{:02x} req_ver=0x{:02x}",
+                                e.spec_byte(),
+                                req_version.to_u8()
+                            );
+                        }
+                        self.send_error_pdu(&io, e, req_version)?
                     }
                 }
-                SpdmPalIoKind::SecuredMessage => {
-                    match handle_secured_request(
-                        &mut self.state,
-                        &mut self.sessions,
-                        &self.pal,
-                        &io,
-                        &self.vdm_backend,
-                    ) {
-                        Ok(Some(mut rsp)) => {
-                            #[cfg(feature = "debug-trace")]
-                            {
-                                let _ = writeln!(&mut console, "[spdm] sec rsp len={}", rsp.len());
-                            }
-                            self.pal
-                                .send_response(&io, SpdmPalIoKind::SecuredMessage, &mut rsp)?
+            }
+            SpdmPalIoKind::SecuredMessage => {
+                match handle_secured_request(
+                    &mut self.state,
+                    &mut self.sessions,
+                    &self.pal,
+                    &io,
+                    &self.vdm_backend,
+                ) {
+                    Ok(Some(mut rsp)) => {
+                        #[cfg(feature = "debug-trace")]
+                        {
+                            let _ = writeln!(&mut console, "[spdm] sec rsp len={}", rsp.len());
                         }
-                        Ok(None) => {}
-                        Err(e) => {
-                            if e.is_no_response() {
-                                continue;
-                            }
-                            #[cfg(feature = "debug-trace")]
-                            {
-                                let _ = writeln!(
-                                    &mut console,
-                                    "[spdm] sec err spec=0x{:02x}",
-                                    e.spec_byte()
-                                );
-                            }
-                            self.send_error_pdu(&io, e, self.state.version)?
+                        self.pal
+                            .send_response(&io, SpdmPalIoKind::SecuredMessage, &mut rsp)?
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        if e.is_no_response() {
+                            return Ok(Step::Handled);
                         }
+                        #[cfg(feature = "debug-trace")]
+                        {
+                            let _ = writeln!(
+                                &mut console,
+                                "[spdm] sec err spec=0x{:02x}",
+                                e.spec_byte()
+                            );
+                        }
+                        self.send_error_pdu(&io, e, self.state.version)?
                     }
                 }
             }
         }
+        Ok(Step::Handled)
     }
 
     /// Builds and sends a SPDM `ERROR` PDU.
@@ -1130,6 +1163,10 @@ mod heartbeat_liveness_tests;
 #[cfg(test)]
 #[path = "tests/version.rs"]
 mod version_tests;
+
+#[cfg(test)]
+#[path = "tests/step.rs"]
+mod step_tests;
 
 #[cfg(test)]
 #[path = "tests/secured_session.rs"]

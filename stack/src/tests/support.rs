@@ -145,6 +145,12 @@ pub struct TestPal {
     pub hash_finishes: RefCell<Vec<Vec<u8>>>,
     pub aead_decrypt_error: Cell<Option<PalErrorCode>>,
     pub last_aead_decrypt_sequence: Cell<Option<u64>>,
+    /// Request handed out by the next `try_recv_request`.
+    pub inbox: RefCell<Option<TestIo>>,
+    /// Error returned by the next `try_recv_request`, ahead of `inbox`.
+    pub recv_error: Cell<Option<PalErrorCode>>,
+    /// Frames passed to `send_response`, in order.
+    pub sent: RefCell<Vec<(SpdmPalIoKind, Vec<u8>)>>,
 }
 
 /// Signing input captured by [`TestPal::sign`], owned so tests can assert on it
@@ -198,6 +204,9 @@ impl Default for TestPal {
             hash_finishes: RefCell::new(Vec::new()),
             aead_decrypt_error: Cell::new(None),
             last_aead_decrypt_sequence: Cell::new(None),
+            inbox: RefCell::new(None),
+            recv_error: Cell::new(None),
+            sent: RefCell::new(Vec::new()),
         }
     }
 }
@@ -289,6 +298,13 @@ impl SpdmPalIoTransport for TestPal {
         Err(spdm_errors::codes::NOT_IMPLEMENTED)
     }
 
+    fn try_recv_request(&self) -> PalResult<Option<Self::Io<'_>>> {
+        if let Some(err) = self.recv_error.take() {
+            return Err(err);
+        }
+        Ok(self.inbox.borrow_mut().take())
+    }
+
     fn now(&self) -> Milliseconds {
         Milliseconds(*self.now_ms.borrow())
     }
@@ -296,10 +312,11 @@ impl SpdmPalIoTransport for TestPal {
     fn send_response(
         &self,
         _io: &Self::Io<'_>,
-        _kind: SpdmPalIoKind,
-        _msg: &mut [u8],
+        kind: SpdmPalIoKind,
+        msg: &mut [u8],
     ) -> PalResult<()> {
-        Err(spdm_errors::codes::NOT_IMPLEMENTED)
+        self.sent.borrow_mut().push((kind, msg.to_vec()));
+        Ok(())
     }
 }
 
